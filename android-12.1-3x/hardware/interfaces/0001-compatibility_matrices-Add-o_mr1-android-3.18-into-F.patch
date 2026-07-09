@@ -1,0 +1,29 @@
+From 37cf213383591fa0cad2ccbbcf0c467477d637ff Mon Sep 17 00:00:00 2001
+From: SirRGB <sirrgb@proton.me>
+Date: Thu, 15 Feb 2024 16:32:05 +0100
+Subject: [PATCH] compatibility_matrices: Add o_mr1/android-3.18 into FCM 3
+
+FCM 2 is gone, so just add it there.
+
+based on https://review.lineageos.org/c/LineageOS/android_hardware_interfaces/+/372029
+
+Signed-off-by: SirRGB <sirrgb@proton.me>
+---
+ compatibility_matrices/Android.bp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/compatibility_matrices/Android.bp b/compatibility_matrices/Android.bp
+index 31fa1ae403..10ac4e8057 100644
+--- a/compatibility_matrices/Android.bp
++++ b/compatibility_matrices/Android.bp
+@@ -28,6 +28,7 @@ vintf_compatibility_matrix {
+         "compatibility_matrix.3.xml",
+     ],
+     kernel_configs: [
++        "kernel_config_o_mr1_3.18",
+         "kernel_config_p_4.4",
+         "kernel_config_p_4.9",
+         "kernel_config_p_4.14",
+-- 
+2.47.3
+
