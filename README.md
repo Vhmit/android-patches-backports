@@ -1,7 +1,7 @@
 ## Instructions:
 
 ```
-git clone https://gitlab.com/schizo-space/android-patches patches
+git clone https://github.com/Vhmit/android-patches-backports patches
 ```
 ```
 ./patches/apply.sh
