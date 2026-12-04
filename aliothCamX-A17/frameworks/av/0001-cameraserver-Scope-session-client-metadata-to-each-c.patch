@@ -1,0 +1,237 @@
+From 3f6c239c229258c21d979525fece82a6266e67e6 Mon Sep 17 00:00:00 2001
+From: johnmart19 <johnivan19999@gmail.com>
+Date: Thu, 24 Sep 2026 04:53:42 +0300
+Subject: [PATCH] cameraserver: Scope session client metadata to each camera
+ device
+
+Store package identity on each non-shared camera device instead of mutable
+global connection state. Resolve the configured vendor tag against the owning
+provider, require TYPE_BYTE and update an owned metadata copy.
+
+Preserve camera.package_name. Gate the Xiaomi client-name fallback behind the
+default-off camera.xiaomi_session_client_name product build flag. Products
+must opt in explicitly; other products do not perform the fallback lookup.
+
+Assisted-by: LLM - GPT-6.1 Sol Max
+---
+ services/camera/libcameraservice/Android.bp   |  6 +-
+ .../camera/libcameraservice/CameraService.cpp |  9 ---
+ .../camera/libcameraservice/CameraService.h   |  2 -
+ .../common/Camera2ClientBase.cpp              |  7 +++
+ .../common/CameraDeviceBase.h                 |  4 ++
+ .../device3/Camera3Device.cpp                 | 62 +++++++++++++++----
+ .../libcameraservice/device3/Camera3Device.h  |  5 ++
+ 7 files changed, 70 insertions(+), 25 deletions(-)
+
+diff --git a/services/camera/libcameraservice/Android.bp b/services/camera/libcameraservice/Android.bp
+index d32a3548d7..5f5a6ea1e5 100644
+--- a/services/camera/libcameraservice/Android.bp
++++ b/services/camera/libcameraservice/Android.bp
+@@ -258,7 +258,11 @@ cc_library {
+         "-Wextra",
+         "-Werror",
+         "-Wno-ignored-qualifiers",
+-    ] + select(soong_config_variable("camera", "package_name"), {
++    ] + select(soong_config_variable("camera", "xiaomi_session_client_name"), {
++        true: ["-DXIAOMI_SESSION_CLIENT_NAME"],
++        false: [],
++        default: [],
++    }) + select(soong_config_variable("camera", "package_name"), {
+         any @ flag_val: ["-DCAMERA_PACKAGE_NAME=\"" + flag_val + "\""],
+         default: [],
+     }) + select(soong_config_variable("camera", "needs_client_info_lib"), {
+diff --git a/services/camera/libcameraservice/CameraService.cpp b/services/camera/libcameraservice/CameraService.cpp
+index eda51932eb..7d2589db59 100644
+--- a/services/camera/libcameraservice/CameraService.cpp
++++ b/services/camera/libcameraservice/CameraService.cpp
+@@ -209,9 +209,6 @@ constexpr int32_t kInvalidDeviceId = -1;
+ // Set to keep track of logged service error events.
+ static std::set<std::string> sServiceErrorEventSet;
+ 
+-// Current camera package name
+-static std::string sCurrPackageName;
+-
+ CameraService::CameraService(
+         std::shared_ptr<CameraServiceProxyWrapper> cameraServiceProxyWrapper,
+         std::shared_ptr<AttributionAndPermissionUtils> attributionAndPermissionUtils) :
+@@ -1584,10 +1581,6 @@ Status CameraService::filterGetInfoErrorCode(status_t err) {
+     }
+ }
+ 
+-std::string CameraService::getCurrPackageName() {
+-    return sCurrPackageName;
+-}
+-
+ Status CameraService::makeClient(
+         const sp<CameraService>& cameraService, const sp<IInterface>& cameraCb,
+         const AttributionSourceState& clientAttribution, int callingPid, bool systemNativeClient,
+@@ -2608,8 +2601,6 @@ Status CameraService::connectHelper(const sp<CALLBACK>& cameraCb, const std::str
+     const std::string clientPackageName =
+             clientAttribution.packageName.value_or(kUnknownPackageName);
+ 
+-    sCurrPackageName = clientPackageName;
+-
+     {
+         // Acquire mServiceLock and prevent other clients from connecting
+         std::unique_ptr<AutoConditionLock> lock =
+diff --git a/services/camera/libcameraservice/CameraService.h b/services/camera/libcameraservice/CameraService.h
+index 3b6967b117..59f0a4dd2e 100644
+--- a/services/camera/libcameraservice/CameraService.h
++++ b/services/camera/libcameraservice/CameraService.h
+@@ -350,8 +350,6 @@ public:
+      */
+     bool isAutomotiveExteriorSystemCamera(const std::string& cameraId) const;
+ 
+-    static std::string getCurrPackageName();
+-
+     /////////////////////////////////////////////////////////////////////
+     // CameraClient functionality
+ 
+diff --git a/services/camera/libcameraservice/common/Camera2ClientBase.cpp b/services/camera/libcameraservice/common/Camera2ClientBase.cpp
+index 9f8e03c9e7..99e110eb68 100644
+--- a/services/camera/libcameraservice/common/Camera2ClientBase.cpp
++++ b/services/camera/libcameraservice/common/Camera2ClientBase.cpp
+@@ -155,6 +155,13 @@ status_t Camera2ClientBase<TClientBase>::initializeImpl(TProviderPtr providerPtr
+         return res;
+     }
+ 
++    // A different (even rejected) connect attempt must not change the identity
++    // used by this device's later stream configurations. A shared device has
++    // several clients, so there is no single package to synthesize for it.
++    if (!TClientBase::mSharedMode) {
++        mDevice->setSessionClientPackageName(TClientBase::getPackageName());
++    }
++
+     res = mDevice->initialize(providerPtr, monitorTags);
+     if (res != OK) {
+         ALOGE("%s: Camera %s: unable to initialize device: %s (%d)",
+diff --git a/services/camera/libcameraservice/common/CameraDeviceBase.h b/services/camera/libcameraservice/common/CameraDeviceBase.h
+index 4dcd2d59e7..9e88154a24 100644
+--- a/services/camera/libcameraservice/common/CameraDeviceBase.h
++++ b/services/camera/libcameraservice/common/CameraDeviceBase.h
+@@ -101,6 +101,10 @@ class CameraDeviceBase : public virtual FrameProducer {
+ 
+     virtual status_t initialize(sp<CameraProviderManager> manager,
+             const std::string& monitorTags) = 0;
++    // Set before initialization for non-shared clients. The default keeps other
++    // device implementations source-compatible; it does not enable tag injection.
++    virtual void setSessionClientPackageName(const std::string& /*packageName*/) {}
++
+     virtual status_t disconnect() = 0;
+     virtual status_t disconnectClient(int) {return OK;};
+ 
+diff --git a/services/camera/libcameraservice/device3/Camera3Device.cpp b/services/camera/libcameraservice/device3/Camera3Device.cpp
+index c6839e09e5..80943b2452 100644
+--- a/services/camera/libcameraservice/device3/Camera3Device.cpp
++++ b/services/camera/libcameraservice/device3/Camera3Device.cpp
+@@ -156,6 +156,17 @@ Camera3Device::~Camera3Device()
+     disconnectImpl();
+ }
+ 
++void Camera3Device::setSessionClientPackageName(const std::string& packageName) {
++    Mutex::Autolock interfaceLock(mInterfaceLock);
++    Mutex::Autolock stateLock(mLock);
++    // The binding is immutable once the device can accept configurations.
++    if (mStatus != STATUS_UNINITIALIZED) {
++        ALOGW("%s: client identity must be set before initialization", __FUNCTION__);
++        return;
++    }
++    mSessionClientPackageName = packageName;
++}
++
+ const std::string& Camera3Device::getId() const {
+     return mId;
+ }
+@@ -2570,8 +2581,9 @@ bool Camera3Device::reconfigureCamera(const CameraMetadata& sessionParams, int c
+ 
+ 
+ status_t Camera3Device::configureStreamsLocked(int operatingMode,
+-        const CameraMetadata& sessionParams, bool notifyRequestThread) {
++        const CameraMetadata& originalSessionParams, bool notifyRequestThread) {
+     ATRACE_CALL();
++    CameraMetadata sessionParams(originalSessionParams);
+     status_t res;
+     // Stream/surface setup can include a lot of binder IPC. Raise the
+     // thread priority when running the binder IPC heavy configuration
+@@ -2591,19 +2603,43 @@ status_t Camera3Device::configureStreamsLocked(int operatingMode,
+ #ifdef CAMERA_PACKAGE_NAME
+     sp<VendorTagDescriptor> vTags;
+     sp<VendorTagDescriptorCache> vCache = VendorTagDescriptorCache::getGlobalVendorTagCache();
+-    if (vCache.get()) {
+-        const camera_metadata_t *metaBuffer = sessionParams.getAndLock();
+-        metadata_vendor_id_t vendorId = get_camera_metadata_vendor_id(metaBuffer);
+-        sessionParams.unlock(metaBuffer);
+-        vCache->getVendorTagDescriptor(vendorId, &vTags);
++    // Empty session parameters need not have a vendor ID. Use the provider
++    // associated with this camera, rather than looking up an invalid cache key.
++    if (vCache.get() &&
++            vCache->getVendorTagDescriptor(mVendorTagId, &vTags) == OK && vTags.get()) {
+         uint32_t tag;
+-        if (CameraMetadata::getTagFromName(CAMERA_PACKAGE_NAME, vTags.get(), &tag)) {
+-            ALOGE("%s: Unable to get %s tag", __FUNCTION__, CAMERA_PACKAGE_NAME);
+-        } else {
+-            std::string pkgName = CameraService::getCurrPackageName();
+-            status_t res = const_cast<CameraMetadata&>(sessionParams).update(tag, String8(pkgName.c_str()));
+-            if (res) {
+-                ALOGE("%s: metadata update failed, res = %d", __FUNCTION__, res);
++        // Retain devices which configure a full tag name. Xiaomi's client-name
++        // tag is not the application's package name (e.g. com.android.camera).
++        status_t tagStatus = CameraMetadata::getTagFromName(
++                CAMERA_PACKAGE_NAME, vTags.get(), &tag);
++#ifdef XIAOMI_SESSION_CLIENT_NAME
++        // Preserve the product's package setting. This provider-specific fallback
++        // is an independent opt-in, not a reinterpretation of that setting.
++        if (tagStatus != OK) {
++            tagStatus = CameraMetadata::getTagFromName(
++                    "com.xiaomi.sessionparams.clientName", vTags.get(), &tag);
++        }
++#endif
++        if (tagStatus == OK && vTags->getTagType(tag) == TYPE_BYTE) {
++            const std::string& pkgName = mSessionClientPackageName;
++            if (!pkgName.empty()) {
++                // Own the buffer before setting its vendor ID. Never mutate
++                // the caller's const metadata through a const_cast.
++                camera_metadata_t *buffer = sessionParams.release();
++                if (buffer == nullptr) {
++                    buffer = allocate_camera_metadata(1, pkgName.size() + 1);
++                }
++                if (buffer != nullptr) {
++                    set_camera_metadata_vendor_id(buffer, mVendorTagId);
++                    sessionParams.acquire(buffer);
++                    status_t updateStatus = sessionParams.update(tag, String8(pkgName.c_str()));
++                    if (updateStatus != OK) {
++                        ALOGE("%s: client-name metadata update failed: %d",
++                                __FUNCTION__, updateStatus);
++                    }
++                } else {
++                    ALOGE("%s: unable to allocate client-name metadata", __FUNCTION__);
++                }
+             }
+         }
+     }
+diff --git a/services/camera/libcameraservice/device3/Camera3Device.h b/services/camera/libcameraservice/device3/Camera3Device.h
+index dcc1280d93..21c748ac15 100644
+--- a/services/camera/libcameraservice/device3/Camera3Device.h
++++ b/services/camera/libcameraservice/device3/Camera3Device.h
+@@ -116,6 +116,7 @@ class Camera3Device :
+      */
+ 
+     const std::string& getId() const override;
++    void setSessionClientPackageName(const std::string& packageName) override;
+ 
+     metadata_vendor_id_t getVendorTagId() const override { return mVendorTagId; }
+ 
+@@ -468,6 +469,10 @@ class Camera3Device :
+     // Camera device ID
+     const std::string          mId;
+ 
++    // Bound to this client before initialization; guarded by mLock. Shared
++    // devices deliberately leave this unset rather than borrowing an identity.
++    std::string                mSessionClientPackageName;
++
+     // Legacy camera client flag
+     bool                       mLegacyClient;
+ 
+-- 
+2.34.1
+

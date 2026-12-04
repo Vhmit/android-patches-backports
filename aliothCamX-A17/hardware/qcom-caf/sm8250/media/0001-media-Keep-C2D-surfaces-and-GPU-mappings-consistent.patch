@@ -1,0 +1,154 @@
+From b45e0b6f691ab9939ab5dbd2e376974eb37a2d1e Mon Sep 17 00:00:00 2001
+From: Ivan Martynov <johnivan19999@gmail.com>
+Date: Sat, 19 Sep 2026 23:50:23 +0300
+Subject: [PATCH] media: Keep C2D surfaces and GPU mappings consistent
+
+Balance C2D surface and GPU mapping lifetimes, and refresh C2D surfaces
+when the color range or PI layout changes.
+
+Combined changes:
+- media: Balance C2D surface and GPU mapping lifetimes
+- media: Refresh C2D surfaces when color range or PI layout changes
+
+Assisted-by: LLM - GPT-6.1 Sol Max
+---
+ libc2dcolorconvert/C2DColorConverter.cpp      | 63 +++++++------------
+ .../vidc/venc/src/omx_video_base.cpp          |  2 +-
+ 2 files changed, 25 insertions(+), 40 deletions(-)
+
+diff --git a/libc2dcolorconvert/C2DColorConverter.cpp b/libc2dcolorconvert/C2DColorConverter.cpp
+index fc38d51a..709e1d08 100644
+--- a/libc2dcolorconvert/C2DColorConverter.cpp
++++ b/libc2dcolorconvert/C2DColorConverter.cpp
+@@ -57,6 +57,7 @@ C2DColorConverter::C2DColorConverter()
+     mDstSurfaceDef = NULL;
+ 
+     mConversionNeeded = false;
++    mFlags = 0;
+ 
+     pthread_mutex_init(&mLock, NULL);
+ 
+@@ -120,24 +121,18 @@ C2DColorConverter::~C2DColorConverter()
+         }
+ 
+         if (mSrcSurfaceDef) {
+-            if (isYUVSurface(mSrcFormat)) {
+-                delete ((C2D_YUV_SURFACE_DEF *)mSrcSurfaceDef);
+-            } else {
+-                delete ((C2D_RGB_SURFACE_DEF *)mSrcSurfaceDef);
+-            }
++            free(mSrcSurfaceDef);
+         }
+ 
+         if (mDstSurfaceDef) {
+-            if (isYUVSurface(mDstFormat)) {
+-                delete ((C2D_YUV_SURFACE_DEF *)mDstSurfaceDef);
+-            } else {
+-                delete ((C2D_RGB_SURFACE_DEF *)mDstSurfaceDef);
+-            }
++            free(mDstSurfaceDef);
+         }
+         mSrcSurfaceDef = NULL;
+         mDstSurfaceDef = NULL;
+     }
+ 
++    pthread_mutex_destroy(&mLock);
++
+     if (mC2DLibHandle) {
+         dlclose(mC2DLibHandle);
+         mC2DLibHandle = NULL;
+@@ -161,8 +156,9 @@ bool C2DColorConverter::isPropChanged(size_t srcWidth, size_t srcHeight, size_t
+             mSrcFormat != srcFormat  ||
+             mDstFormat != dstFormat  ||
+             mSrcStride != srcStride  ||
+-            (mFlags & private_handle_t::PRIV_FLAGS_UBWC_ALIGNED)  !=
+-                      (flags  & private_handle_t::PRIV_FLAGS_UBWC_ALIGNED));
++            ((mFlags ^ flags) & (private_handle_t::PRIV_FLAGS_UBWC_ALIGNED |
++                                  private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI |
++                                  private_handle_t::PRIV_FLAGS_ITU_R_601_FR)) != 0);
+ }
+ 
+ bool C2DColorConverter::setResolution(size_t srcWidth, size_t srcHeight,
+@@ -288,26 +284,23 @@ bool C2DColorConverter::convertC2D(int srcFd, void *srcBase, void * srcData,
+ 
+           mBlit.surface_id = mSrcSurface;
+           ret = mC2DDraw(mDstSurface, mRotation, 0, 0, 0, &mBlit, 1);
+-          mC2DFinish(mDstSurface);
+-
+-          if (ret == C2D_STATUS_OK) {
+-            bool unmappedSrcSuccess;
+-            unmappedSrcSuccess = unmapGPUAddr((unsigned long)srcMappedGpuAddr);
+-
+-            bool unmappedDstSuccess;
+-            unmappedDstSuccess = unmapGPUAddr((unsigned long)dstMappedGpuAddr);
++          // Attempt to drain even a failed draw before releasing its mappings.
++          C2D_STATUS finish_ret = mC2DFinish(mDstSurface);
++          bool unmappedSrcSuccess = unmapGPUAddr((unsigned long)srcMappedGpuAddr);
++          bool unmappedDstSuccess = unmapGPUAddr((unsigned long)dstMappedGpuAddr);
+ 
+-            if (!unmappedSrcSuccess || !unmappedDstSuccess) {
+-              ALOGE("%s: unmapping GPU address failed (%d:%d)", __FUNCTION__,
+-                    unmappedSrcSuccess, unmappedDstSuccess);
+-              status = false;
+-            } else {
+-              status = true;
+-            }
+-          } else {
++          if (ret != C2D_STATUS_OK) {
+             ALOGE("%s: C2D Draw failed (%d)", __FUNCTION__, ret);
+-            status = false;
+           }
++          if (finish_ret != C2D_STATUS_OK) {
++            ALOGE("%s: C2D Finish failed (%d)", __FUNCTION__, finish_ret);
++          }
++          if (!unmappedSrcSuccess || !unmappedDstSuccess) {
++            ALOGE("%s: unmapping GPU address failed (%d:%d)", __FUNCTION__,
++                  unmappedSrcSuccess, unmappedDstSuccess);
++          }
++          status = ret == C2D_STATUS_OK && finish_ret == C2D_STATUS_OK &&
++                   unmappedSrcSuccess && unmappedDstSuccess;
+         } else {
+           ALOGE("%s: Update dst surface def failed (%d)", __FUNCTION__, ret);
+           unmapGPUAddr((unsigned long)srcMappedGpuAddr);
+@@ -355,11 +348,7 @@ void C2DColorConverter::ClearSurfaces()
+         }
+ 
+          if (mSrcSurfaceDef) {
+-            if (isYUVSurface(mSrcFormat)) {
+-                delete ((C2D_YUV_SURFACE_DEF *)mSrcSurfaceDef);
+-            } else {
+-                delete ((C2D_RGB_SURFACE_DEF *)mSrcSurfaceDef);
+-            }
++            free(mSrcSurfaceDef);
+             mSrcSurfaceDef = NULL;
+         }
+ 
+@@ -369,11 +358,7 @@ void C2DColorConverter::ClearSurfaces()
+         }
+ 
+         if (mDstSurfaceDef) {
+-            if (isYUVSurface(mDstFormat)) {
+-                delete ((C2D_YUV_SURFACE_DEF *)mDstSurfaceDef);
+-            } else {
+-                delete ((C2D_RGB_SURFACE_DEF *)mDstSurfaceDef);
+-            }
++            free(mDstSurfaceDef);
+             mDstSurfaceDef = NULL;
+         }
+ }
+diff --git a/mm-video-v4l2/vidc/venc/src/omx_video_base.cpp b/mm-video-v4l2/vidc/venc/src/omx_video_base.cpp
+index a116aaa4..a84f681b 100644
+--- a/mm-video-v4l2/vidc/venc/src/omx_video_base.cpp
++++ b/mm-video-v4l2/vidc/venc/src/omx_video_base.cpp
+@@ -5302,7 +5302,7 @@ OMX_ERRORTYPE  omx_video::empty_this_buffer_opaque(OMX_IN OMX_HANDLETYPE hComp,
+                                 m_sInPortDef.format.video.nFrameWidth,
+                                 m_sInPortDef.format.video.nFrameHeight,
+                                 c2dSrcFmt, c2dDestFmt,
+-                                handle->flags, handle->width)) {
++                                handle->flags | full_range_flag, handle->width)) {
+             DEBUG_PRINT_HIGH("C2D setRotation - %u", m_sConfigFrameRotation.nRotation);
+             if (m_no_vpss && is_rotation_enabled()) {
+                 c2dcc.setRotation(m_sConfigFrameRotation.nRotation);
+-- 
+2.34.1
+

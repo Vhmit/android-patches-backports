@@ -1,0 +1,240 @@
+From 1d4552e0b5d2cfc98c9b34a0ef35e44819cf769c Mon Sep 17 00:00:00 2001
+From: Ivan Martynov <johnivan19999@gmail.com>
+Date: Fri, 18 Sep 2026 13:42:17 +0300
+Subject: [PATCH 1/2] gralloc: Validate legacy Adreno layouts and allocation
+ failures
+
+Reject formats that have no legacy Adreno mapping before metadata/layout
+probing, validate GPU and metadata sizes, and unwind primary/metadata ION
+allocations on every failed path.
+
+Keep mapper capability probes allocation-free, preserve the vendor buffer
+ABI and existing supported formats, and report unsupported real requests
+without advertising new format support.
+
+Assisted-by: LLM - GPT-6.1 Sol Max
+---
+ gralloc/QtiMapper.cpp      |  8 +++-----
+ gralloc/QtiMapper4.cpp     |  8 +++-----
+ gralloc/gr_adreno_info.cpp | 30 ++++++++++++++++++++++++++----
+ gralloc/gr_adreno_info.h   |  2 ++
+ gralloc/gr_buf_mgr.cpp     | 13 ++++++++++++-
+ gralloc/gr_utils.cpp       | 18 ++++++++++++++++--
+ 6 files changed, 62 insertions(+), 17 deletions(-)
+
+diff --git a/gralloc/QtiMapper.cpp b/gralloc/QtiMapper.cpp
+index d8dd6750..0b2860cf 100644
+--- a/gralloc/QtiMapper.cpp
++++ b/gralloc/QtiMapper.cpp
+@@ -280,11 +280,9 @@ Return<void> QtiMapper::isSupported(const BufferDescriptorInfo_3_0 &descriptor_i
+ 
+   buffer_handle_t buffer;
+   err = static_cast<IMapper_3_0_Error>(buf_mgr_->AllocateBuffer(desc, &buffer, 0, true));
+-  if (err != Error::NONE) {
+-    hidl_cb(err, false);
+-  } else {
+-    hidl_cb(err, true);
+-  }
++  // Descriptor validation errors were handled above. This is a dry run:
++  // an unsupported layout is a negative capability result, not an RPC error.
++  hidl_cb(Error::NONE, err == Error::NONE);
+ 
+   return Void();
+ }
+diff --git a/gralloc/QtiMapper4.cpp b/gralloc/QtiMapper4.cpp
+index fe12dd0c..4379a70c 100644
+--- a/gralloc/QtiMapper4.cpp
++++ b/gralloc/QtiMapper4.cpp
+@@ -453,11 +453,9 @@ Return<void> QtiMapper::isSupported(const BufferDescriptorInfo_4_0 &descriptor_i
+ 
+   buffer_handle_t buffer;
+   err = static_cast<IMapper_4_0_Error>(buf_mgr_->AllocateBuffer(desc, &buffer, 0, true));
+-  if (err != Error::NONE) {
+-    hidl_cb(err, false);
+-  } else {
+-    hidl_cb(err, true);
+-  }
++  // Descriptor validation errors were handled above. This is a dry run:
++  // an unsupported layout is a negative capability result, not an RPC error.
++  hidl_cb(Error::NONE, err == Error::NONE);
+ 
+   return Void();
+ }
+diff --git a/gralloc/gr_adreno_info.cpp b/gralloc/gr_adreno_info.cpp
+index 63b03d70..297b3002 100644
+--- a/gralloc/gr_adreno_info.cpp
++++ b/gralloc/gr_adreno_info.cpp
+@@ -30,6 +30,7 @@
+ #include <log/log.h>
+ #include <cutils/properties.h>
+ #include <dlfcn.h>
++#include <limits>
+ #include <mutex>
+ 
+ #include "gr_adreno_info.h"
+@@ -181,7 +182,7 @@ uint32_t AdrenoMemInfo::GetGpuPixelAlignment() {
+   return 1;
+ }
+ 
+-ADRENOPIXELFORMAT AdrenoMemInfo::GetGpuPixelFormat(int hal_format) {
++static ADRENOPIXELFORMAT LookupGpuPixelFormat(int hal_format) {
+   switch (hal_format) {
+     case HAL_PIXEL_FORMAT_RGBA_8888:
+       return ADRENO_PIXELFORMAT_R8G8B8A8;
+@@ -287,13 +288,25 @@ ADRENOPIXELFORMAT AdrenoMemInfo::GetGpuPixelFormat(int hal_format) {
+     case HAL_PIXEL_FORMAT_COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR:
+       return ADRENO_PIXELFORMAT_ASTC_12X12_SRGB;
+     default:
+-      ALOGE("%s: No map for format: 0x%x", __FUNCTION__, hal_format);
+       break;
+   }
+ 
+   return ADRENO_PIXELFORMAT_UNKNOWN;
+ }
+ 
++ADRENOPIXELFORMAT AdrenoMemInfo::GetGpuPixelFormat(int hal_format) {
++  const auto gpu_format = LookupGpuPixelFormat(hal_format);
++  if (gpu_format == ADRENO_PIXELFORMAT_UNKNOWN) {
++    ALOGE("%s: No map for format: 0x%x", __FUNCTION__, hal_format);
++  }
++  return gpu_format;
++}
++
++bool AdrenoMemInfo::IsGpuPixelFormatSupported(int hal_format) {
++  // A format lookup alone does not guarantee that a complete layout is supported.
++  return LookupGpuPixelFormat(hal_format) != ADRENO_PIXELFORMAT_UNKNOWN;
++}
++
+ uint32_t AdrenoMemInfo::AdrenoGetMetadataBlobSize() {
+   if (LINK_adreno_get_metadata_blob_size) {
+     return LINK_adreno_get_metadata_blob_size();
+@@ -304,9 +317,13 @@ uint32_t AdrenoMemInfo::AdrenoGetMetadataBlobSize() {
+ int AdrenoMemInfo::AdrenoInitMemoryLayout(void *metadata_blob, int width, int height, int depth,
+   int format, int num_samples, int isUBWC, uint64_t usage, uint32_t num_planes) {
+   if (LINK_adreno_init_memory_layout) {
++    const auto gpu_format = GetGpuPixelFormat(format);
++    if (gpu_format == ADRENO_PIXELFORMAT_UNKNOWN) {
++      return -1;
++    }
+     surface_tile_mode_t tile_mode = static_cast<surface_tile_mode_t> (isUBWC);
+     return LINK_adreno_init_memory_layout(metadata_blob, width, height, depth,
+-                                          GetGpuPixelFormat(format), num_samples,
++                                          gpu_format, num_samples,
+                                           tile_mode, usage, num_planes);
+   }
+   return -1;
+@@ -315,9 +332,14 @@ int AdrenoMemInfo::AdrenoInitMemoryLayout(void *metadata_blob, int width, int he
+ uint32_t AdrenoMemInfo::AdrenoGetAlignedGpuBufferSize(void *metadata_blob) {
+   if (LINK_adreno_get_aligned_gpu_buffer_size) {
+     uint64_t size = LINK_adreno_get_aligned_gpu_buffer_size(metadata_blob);
++    // The gralloc handle and allocation interfaces carry a 32-bit byte size.
++    // Never truncate a larger GPU layout into an undersized allocation.
++    if (size > std::numeric_limits<uint32_t>::max()) {
++      return 0;
++    }
+     return static_cast<uint32_t>(size);
+   }
+-  return -1;
++  return 0;
+ }
+ 
+ bool AdrenoMemInfo::AdrenoSizeAPIAvaliable() {
+diff --git a/gralloc/gr_adreno_info.h b/gralloc/gr_adreno_info.h
+index 7593cf4b..43eff715 100644
+--- a/gralloc/gr_adreno_info.h
++++ b/gralloc/gr_adreno_info.h
+@@ -179,6 +179,8 @@ class AdrenoMemInfo {
+    * Function to get the corresponding Adreno format for given HAL format
+    */
+   ADRENOPIXELFORMAT GetGpuPixelFormat(int hal_format);
++  // Quiet preflight for capability queries; does not validate dimensions or usage.
++  bool IsGpuPixelFormatSupported(int hal_format);
+ 
+   /*
+    * Function to get graphics metadata blob size
+diff --git a/gralloc/gr_buf_mgr.cpp b/gralloc/gr_buf_mgr.cpp
+index 4cb42e99..416180b0 100644
+--- a/gralloc/gr_buf_mgr.cpp
++++ b/gralloc/gr_buf_mgr.cpp
+@@ -1061,7 +1061,7 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
+   std::lock_guard<std::mutex> buffer_lock(buffer_lock_);
+ 
+   uint64_t reserved_size = descriptor.GetReservedSize();
+-  if (reserved_size + sizeof(MetaData_t) + getpagesize() >= UINT32_MAX) {
++  if (reserved_size >= UINT32_MAX - sizeof(MetaData_t) - getpagesize()) {
+     return Error::UNSUPPORTED;
+   }
+ 
+@@ -1080,6 +1080,13 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
+ 
+   GraphicsMetadata graphics_metadata = {};
+   err = GetBufferSizeAndDimensions(info, &size, &alignedw, &alignedh, &graphics_metadata);
++  if (err == -ENOTSUP) {
++    if (!testAlloc) {
++      ALOGE("%s: Unsupported GPU format 0x%x for allocation %dx%d usage %" PRIu64,
++            __FUNCTION__, format, info.width, info.height, usage);
++    }
++    return Error::UNSUPPORTED;
++  }
+   if (err < 0) {
+     return Error::BAD_DESCRIPTOR;
+   }
+@@ -1117,6 +1124,7 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
+   err = allocator_->AllocateMem(&e_data, 0, 0);
+   if (err) {
+     ALOGE("gralloc failed to allocate metadata error=%s", strerror(-err));
++    allocator_->FreeBuffer(nullptr, data.size, 0, data.fd, data.ion_handle);
+     return Error::NO_RESOURCES;
+   }
+ 
+@@ -1150,6 +1158,9 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
+ 
+   if (error != 0) {
+     ALOGE("validateAndMap failed");
++    allocator_->FreeBuffer(nullptr, data.size, 0, data.fd, data.ion_handle);
++    allocator_->FreeBuffer(nullptr, e_data.size, 0, e_data.fd, e_data.ion_handle);
++    delete hnd;
+     return Error::BAD_BUFFER;
+   }
+   auto metadata = reinterpret_cast<MetaData_t *>(hnd->base_metadata);
+diff --git a/gralloc/gr_utils.cpp b/gralloc/gr_utils.cpp
+index 41c3aeaf..65a80023 100644
+--- a/gralloc/gr_utils.cpp
++++ b/gralloc/gr_utils.cpp
+@@ -1294,9 +1294,23 @@ int GetBufferLayout(private_handle_t *hnd, uint32_t stride[4], uint32_t offset[4
+ int GetGpuResourceSizeAndDimensions(const BufferInfo &info, unsigned int *size,
+                                     unsigned int *alignedw, unsigned int *alignedh,
+                                     GraphicsMetadata *graphics_metadata) {
+-  GetAlignedWidthAndHeight(info, alignedw, alignedh);
+   AdrenoMemInfo* adreno_mem_info = AdrenoMemInfo::GetInstance();
++  if (!adreno_mem_info->IsGpuPixelFormatSupported(info.format)) {
++    // Capability probes for newer formats are expected on legacy drivers.
++    // Reject before alignment/layout calls, not as a metadata initialization fault.
++    *size = 0;
++    *alignedw = 0;
++    *alignedh = 0;
++    graphics_metadata->size = 0;
++    return -ENOTSUP;
++  }
++  GetAlignedWidthAndHeight(info, alignedw, alignedh);
+   graphics_metadata->size = adreno_mem_info->AdrenoGetMetadataBlobSize();
++  if (graphics_metadata->size == 0 ||
++      graphics_metadata->size > sizeof(graphics_metadata->data)) {
++    *size = 0;
++    return -EINVAL;
++  }
+   uint64_t adreno_usage = info.usage;
+   // If gralloc disables UBWC based on any of the checks,
+   // we pass modified usage flag to adreno to convey this.
+@@ -1321,7 +1335,7 @@ int GetGpuResourceSizeAndDimensions(const BufferInfo &info, unsigned int *size,
+   }
+   // Call adreno api with the metadata blob to get buffer size
+   *size = adreno_mem_info->AdrenoGetAlignedGpuBufferSize(graphics_metadata->data);
+-  return 0;
++  return *size ? 0 : -EINVAL;
+ }
+ 
+ bool CanUseAdrenoForSize(int buffer_type, uint64_t usage) {
+-- 
+2.34.1
+
